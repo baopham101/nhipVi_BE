@@ -154,3 +154,11 @@ FROM nhipvi.nv_play_purchase;
 ```
 
 Sau kích hoạt, token chứa chỉ mục SHA-256 có tiền tố. token_cipher chứa bản mã AES-256-GCM với nonce ngẫu nhiên 12 byte và thẻ xác thực 128 bit, ràng buộc với tài khoản, sản phẩm và chỉ mục. Không sao chép token vào lịch sử. Cơ chế này bảo vệ dữ liệu trong bảng hiện tại khi chỉ cơ sở dữ liệu bị lộ. Bản sao lưu cũ có thể còn token rõ. Giới hạn quyền truy cập bản sao, nhật ký và Render. Không bật ghi tham số SQL hoặc nội dung HTTP.
+
+## Phiên Premium Demo
+
+POST /v1/demo dùng mã ngẫu nhiên 128 bit trong tiêu đề Authorization theo dạng Demo rồi một dấu cách và 32 ký tự hex thường. Không ghi tiêu đề này vào log. API mặc định tắt nếu DEMO_CODE_SHA256 thiếu hoặc không đúng định dạng. Chỉ cấp phiên 4 giờ trong bộ nhớ ứng dụng. Không tạo mã JWT, tài khoản, giao dịch mua hoặc quyền quản trị. Không có thay đổi Supabase. Giới hạn 8 lần sai mỗi phút theo địa chỉ kết nối trên từng tiến trình, có thể dùng chung qua proxy.
+
+Chạy tools/DemoAccess.ps1 trên Windows với -Action Create duy nhất một lần. Mã được bảo vệ bằng DPAPI của người dùng Windows trong LocalAppData/NhipVi/demo-access.dpapi. Chạy với -Action Render để sao chép mã băm vào biến DEMO_CODE_SHA256 của Render. Sau khi triển khai, dùng -Action Play để sao chép mã gốc vào trường Password trong Sign-in details. Không gửi mã vào chat hoặc Git. Xóa lịch sử clipboard sau khi dán. Thử nhập trên bản Android 19 trở lên, kiểm tra các tính năng Premium và kết thúc phiên.
+
+Muốn ngừng cấp phiên mới, bỏ biến và triển khai lại. Muốn đổi mã, lưu bản cũ ở nơi an toàn ngoài Git, đổi tên tệp DPAPI rồi tạo mã mới và cập nhật cả Render lẫn Play Console. Phiên đã cấp có thể hoạt động đến khi hết hạn. Không thay mã giữa đợt xét duyệt.

@@ -29,6 +29,7 @@ class AccountTest {
         MockMvc client = MockMvcBuilders.webAppContextSetup(context).apply(springSecurity()).build();
         client.perform(post(PlayNotifications.PATH).with(jwt())).andExpect(status().isForbidden());
         String path = "/v1/me";
+        client.perform(post(DemoController.PATH)).andExpect(status().isNotFound());
         var alice = jwt().jwt(j -> j.subject("alice"));
         var bob = jwt().jwt(j -> j.subject("bob"));
         client.perform(get(path)).andExpect(status().isUnauthorized());

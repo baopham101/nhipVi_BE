@@ -48,6 +48,7 @@ class SecurityConfiguration {
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .csrf(c -> c.disable()) // Bearer only. No cookies or browser sessions.
             .authorizeHttpRequests(a -> a
+                .requestMatchers(HttpMethod.POST, DemoController.PATH).permitAll()
                 .requestMatchers(HttpMethod.GET, "/v1/me").authenticated()
                 .requestMatchers(HttpMethod.POST, "/v1/me").authenticated()
                 .requestMatchers(HttpMethod.POST, "/v1/me/play").authenticated()
