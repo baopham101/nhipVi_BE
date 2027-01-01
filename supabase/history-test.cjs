@@ -40,6 +40,23 @@ async function test() {
     for(const user of ['anon','authenticated','service_role','nhipvi_api']) {
         assert.equal((await rows("SELECT has_table_privilege('"+user+"','nhipvi.nv_play_history','SELECT,INSERT,UPDATE,DELETE') AS allowed"))[0].allowed,false);
     }
+    await db.exec(sql('billing-vault.sql'));
+    await db.exec(sql('billing-vault.sql'));
+    await db.exec(`
+        SET ROLE nhipvi_api;
+        BEGIN;
+        SELECT key_check FROM nhipvi.nv_play_vault WHERE id=1 FOR UPDATE;
+        UPDATE nhipvi.nv_play_vault SET key_check='v1.mock.verifier' WHERE id=1;
+        UPDATE nhipvi.nv_play_purchase SET token='sha256:'||repeat('a',64),token_cipher='v1.mock.one' WHERE token='old';
+        UPDATE nhipvi.nv_play_purchase SET token='sha256:'||repeat('b',64),token_cipher='v1.mock.two' WHERE token='live';
+        COMMIT;
+    `);
+    await assert.rejects(db.exec("UPDATE nhipvi.nv_play_purchase SET token_cipher=NULL"), /Protected Play token/);
+    await assert.rejects(db.exec("UPDATE nhipvi.nv_play_vault SET key_check=NULL"), /already initialized/);
+    await assert.rejects(db.exec("INSERT INTO nhipvi.nv_play_purchase(token,account_id,product,checked_at,acknowledged) SELECT 'clear',account_id,product,now(),true FROM nhipvi.nv_play_purchase LIMIT 1"),/Protected Play token/);
+    await db.exec('RESET ROLE');
+    await db.exec(sql('billing-vault.sql'));
+    assert.equal(await count(),5);
     await db.exec('DELETE FROM nhipvi.nv_account');
     assert.equal(await count(),0);
     await db.close();

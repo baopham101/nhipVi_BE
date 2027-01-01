@@ -22,6 +22,7 @@ import static org.mockito.Mockito.*;
 })
 class PlayBillingTest {
     @Autowired AccountController api;
+    @Autowired PlayTokenVault vault;
     @Autowired JdbcClient db;
     @Autowired ObjectMapper json;
     @MockitoBean PlayPublisher play;
@@ -98,7 +99,7 @@ class PlayBillingTest {
             CREATE TABLE nv_play_purchase(token varchar primary key,account_id uuid,product varchar,
                 valid_until timestamp with time zone,checked_at timestamp with time zone,acknowledged boolean)
             """).update();
-        var service = new PlayBilling(local,play,true);
+        var service = new PlayBilling(local,play,vault,true);
         var id = java.util.UUID.randomUUID();
         var receipt = new PlayBilling.Receipt(SUB,"rolling-order");
         when(play.lookup(SUB,receipt.token(),service.binding("tester"))).thenReturn(
@@ -196,7 +197,7 @@ class PlayBillingTest {
         var identity=user("retry");
         var account=api.register(identity);
         var receipt=new PlayBilling.Receipt(LIFE,"test-life");
-        var disabled=new PlayBilling(db,play,false);
+        var disabled=new PlayBilling(db,play,vault,false);
         assertNull(disabled.binding("retry"));
         assertThrows(ResponseStatusException.class,()->disabled.claim(account.accountId(),"retry",receipt));
         assertThrows(ResponseStatusException.class,()->api.claim(identity,new PlayBilling.Receipt("bogus","x")));

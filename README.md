@@ -136,3 +136,21 @@ ORDER BY h.observed_at DESC LIMIT 10;
 ```
 
 Kiểm thử migration độc lập bằng node supabase/history-test.cjs sau khi đặt NODE_PATH tới node_modules chứa @electric-sql/pglite. Kiểm thử chỉ dùng PostgreSQL tạm trong bộ nhớ.
+
+### Bảo vệ Purchase Token trên Render và Supabase
+
+1. Xác nhận Render đã chạy phiên bản có PlayTokenVault. Giữ PLAY_BILLING_ENABLED=true. Trên Supabase đã chạy billing-history.sql, dùng chủ schema chạy supabase/billing-vault.sql. Tệp này chuẩn bị bảng và quyền, không chứa khóa. Tránh giao dịch trong lúc chuyển đổi.
+2. Tạo khóa ngẫu nhiên 32 byte dạng 64 ký tự hex một lần cho mỗi môi trường. Từ thư mục backend trên Windows, dùng .\tools\PlayTokenKey.ps1 -Create **chỉ khi chưa tạo khóa**. Bản DPAPI ở %LOCALAPPDATA%\NhipVi\vault\play-token-v1.dpapi gắn với máy và người dùng Windows, cần lưu thêm khóa trong trình quản lý mật khẩu riêng.
+3. Tắt đồng bộ và lịch sử clipboard trước khi dùng .\tools\PlayTokenKey.ps1 -Copy. Lưu vào kho mật khẩu rồi dán vào giá trị PLAY_TOKEN_KEY trên Render. Xóa clipboard ngay. Không gửi cho người khác, không lưu trong Git, SQL, ứng dụng hoặc ảnh chụp. Không dùng nút Generate để thay thế khóa.
+4. Lưu và deploy. Khi khởi động lần đầu với khóa, backend khóa hàng điều phối, chuyển đổi các giao dịch cũ theo lô trong một transaction rồi ghi log Play token vault initialized kèm số lượng. Nếu có lỗi trước commit, toàn bộ chuyển đổi được hoàn tác. Sau commit, kể cả khi deploy lỗi ở bước khác, mọi phiên bản chạy tiếp phải hỗ trợ mã hóa và dùng đúng khóa đó. Nếu mất cấu hình, khôi phục khóa từ bản sao, không xóa key_check. Không hạ cấp về bản cũ. Chưa hỗ trợ đổi khóa trực tiếp.
+5. Kiểm tra bằng truy vấn chỉ đọc bên dưới. Cần enabled=true và pending=0. Sau khi Render Live, thử Khôi phục giao dịch mua và kiểm tra phản hồi RTDN trên giao dịch thử để xác nhận luồng thực tế.
+
+```sql
+SELECT (SELECT key_check IS NOT NULL FROM nhipvi.nv_play_vault WHERE id=1) AS enabled,
+       count(*) AS total,
+       count(*) FILTER (WHERE token_cipher IS NULL OR token_cipher NOT LIKE 'v1.%'
+                         OR token !~ '^sha256:[0-9a-f]{64}$') AS pending
+FROM nhipvi.nv_play_purchase;
+```
+
+Sau kích hoạt, token chứa chỉ mục SHA-256 có tiền tố. token_cipher chứa bản mã AES-256-GCM với nonce ngẫu nhiên 12 byte và thẻ xác thực 128 bit, ràng buộc với tài khoản, sản phẩm và chỉ mục. Không sao chép token vào lịch sử. Cơ chế này bảo vệ dữ liệu trong bảng hiện tại khi chỉ cơ sở dữ liệu bị lộ. Bản sao lưu cũ có thể còn token rõ. Giới hạn quyền truy cập bản sao, nhật ký và Render. Không bật ghi tham số SQL hoặc nội dung HTTP.

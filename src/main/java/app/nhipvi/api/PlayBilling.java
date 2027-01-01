@@ -16,7 +16,10 @@ class PlayBilling {
     private final JdbcClient db;
     private final PlayPublisher publisher;
     private final boolean enabled;
-    PlayBilling(JdbcClient db, PlayPublisher publisher, @Value("${PLAY_BILLING_ENABLED:false}") boolean enabled) {
+    private final PlayTokenVault vault;
+
+    PlayBilling(JdbcClient db, PlayPublisher publisher, PlayTokenVault vault, @Value("${PLAY_BILLING_ENABLED:false}") boolean enabled) {
+        this.vault = vault;
         this.db = db;
         this.publisher = publisher;
         this.enabled = enabled;
@@ -50,7 +53,7 @@ class PlayBilling {
         db.sql("""
             SELECT a.id, a.google_subject, p.product FROM nv_play_purchase p
             JOIN nv_account a ON a.id=p.account_id WHERE p.token=?
-            """).param(token).query((row,i) -> new Owner(row.getObject(1, UUID.class),
+            """).param(vault.lookup(token)).query((row,i) -> new Owner(row.getObject(1, UUID.class),
                 row.getString(2),row.getString(3))).optional()
             .ifPresent(owner -> verify(owner.id(),binding(owner.subject()),new Receipt(owner.product(),token),false));
     }
@@ -86,16 +89,24 @@ class PlayBilling {
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         boolean valid = grant.until().isAfter(now.toInstant());
         if (claim && !valid) throw new ResponseStatusException(HttpStatus.CONFLICT);
+        String lookup = vault.lookup(receipt.token());
         int count;
         if (historyEnabled()) {
             var end = accessEnd(grant,now.toInstant());
             var expiry = grant.reportedExpiry() == null ? null : grant.reportedExpiry().atOffset(ZoneOffset.UTC);
-            if (claim) {
+            if (claim && vault.active()) {
+                db.sql("""
+                    INSERT INTO nv_play_purchase(token,account_id,product,valid_until,checked_at,acknowledged,
+                        play_state,play_expires_at,base_plan,renewal,token_cipher)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                    """).params(lookup,id,receipt.product(),end,started,grant.acknowledged(),
+                        grant.state(),expiry,grant.basePlan(),grant.renewal(),vault.encrypt(id,receipt.product(),receipt.token())).update();
+            } else if (claim) {
                 db.sql("""
                     INSERT INTO nv_play_purchase(token,account_id,product,valid_until,checked_at,acknowledged,
                         play_state,play_expires_at,base_plan,renewal)
                     VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
-                    """).params(receipt.token(),id,receipt.product(),end,started,grant.acknowledged(),
+                    """).params(lookup,id,receipt.product(),end,started,grant.acknowledged(),
                         grant.state(),expiry,grant.basePlan(),grant.renewal()).update();
             }
             count = db.sql("""
@@ -103,25 +114,25 @@ class PlayBilling {
                     play_state=?, play_expires_at=COALESCE(?,play_expires_at), base_plan=COALESCE(?,base_plan), renewal=?
                 WHERE token=? AND account_id=? AND product=? AND checked_at <= ?
                 """).params(end,started,grant.acknowledged(),grant.state(),expiry,grant.basePlan(),grant.renewal(),
-                    receipt.token(),id,receipt.product(),started).update();
+                    lookup,id,receipt.product(),started).update();
         } else {
             if (claim) {
                 db.sql("""
                     INSERT INTO nv_play_purchase(token, account_id, product, valid_until, checked_at, acknowledged)
                     VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-                    """).params(receipt.token(),id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged()).update();
+                    """).params(lookup,id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged()).update();
             }
             count = db.sql("""
                 UPDATE nv_play_purchase SET valid_until=?, checked_at=?, acknowledged=?
                 WHERE token=? AND account_id=? AND product=? AND checked_at <= ?
-                """).params(grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged(),receipt.token(),id,receipt.product(),started).update();
+                """).params(grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged(),lookup,id,receipt.product(),started).update();
         }
         if (count != 1) throw new ResponseStatusException(HttpStatus.CONFLICT);
         // The grant must be durable before acknowledgement. A later sync retries interrupted acknowledgements.
         if (valid && !grant.acknowledged()) {
             publisher.acknowledge(receipt.product(),receipt.token());
             db.sql("UPDATE nv_play_purchase SET acknowledged=true WHERE token=? AND account_id=? AND checked_at=?")
-                .params(receipt.token(),id,started).update();
+                .params(lookup,id,started).update();
         }
         return grant;
     }
@@ -131,11 +142,13 @@ class PlayBilling {
         var manualPlan = new Membership(manual, manual.isAfter(Instant.EPOCH) ? "manual" : null, null);
         if (!enabled) return manualPlan;
         var now = OffsetDateTime.now(ZoneOffset.UTC);
-        var stale = db.sql("""
-            SELECT product, token FROM nv_play_purchase WHERE account_id=? AND valid_until > checked_at
+        String columns = vault.active() ? "product,token,token_cipher" : "product,token";
+        var stale = db.sql("SELECT " + columns + " " + """
+             FROM nv_play_purchase WHERE account_id=? AND valid_until > checked_at
               AND (acknowledged=false OR checked_at < ? OR valid_until <= ?)
             """).params(id,refresh ? now : now.minusMinutes(15),now)
-            .query((row,i)->new Receipt(row.getString(1),row.getString(2))).list();
+            .query((row,i)->new Receipt(row.getString(1),vault.active()
+                ? vault.decrypt(id,row.getString(1),row.getString(2),row.getString(3)) : row.getString(2))).list();
         for (var receipt : stale) {
             try {
                 var grant = verify(id,binding(subject),receipt,false);
