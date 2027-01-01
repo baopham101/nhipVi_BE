@@ -36,6 +36,14 @@ class PlayBillingTest {
              "expiryTime":"2032-01-02T00:00:00Z"}]}
             """;
         assertEquals(Instant.parse("2032-01-02T00:00:00Z"),parse(json.readTree(sub),SUB,"a").until());
+        assertEquals("cancelled",parse(json.readTree(sub),SUB,"a").renewal());
+        assertEquals("yearly",parse(json.readTree(sub),SUB,"a").basePlan());
+        String active = sub.replace("CANCELED","ACTIVE").replace("yearly","monthly")
+            .replace("\"expiryTime\"", "\"autoRenewingPlan\":{\"autoRenewEnabled\":true},\"expiryTime\"");
+        assertEquals("renewing",parse(json.readTree(active),SUB,"a").renewal());
+        assertEquals("monthly",parse(json.readTree(active),SUB,"a").basePlan());
+        assertEquals("grace",parse(json.readTree(sub.replace("CANCELED","IN_GRACE_PERIOD")),SUB,"a").renewal());
+        assertNull(parse(json.readTree(sub.replace("CANCELED","ACTIVE")),SUB,"a").renewal());
         assertThrows(ResponseStatusException.class,()->parse(json.readTree(sub),SUB,"b"));
         for (String state : new String[]{"ON_HOLD","PENDING","EXPIRED","PAUSED"})
             assertEquals(Instant.EPOCH,parse(json.readTree(sub.replace("CANCELED",state)),SUB,"a").until());
@@ -46,6 +54,27 @@ class PlayBillingTest {
         assertEquals(FOREVER,parse(json.readTree(life),LIFE,"a").until());
         assertEquals(Instant.EPOCH,parse(json.readTree(life.replace("PURCHASED","PENDING")),LIFE,"a").until());
         assertEquals(Instant.EPOCH,parse(json.readTree(life.replace("nhipvi_lifetime","other")),LIFE,"a").until());
+    }
+
+    @Test void refreshDetectsCancellationWithoutRemovingPaidTime() {
+        var customer = user("member");
+        var account = api.register(customer);
+        var expiry = Instant.now().plusSeconds(600).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        var receipt = new PlayBilling.Receipt(SUB,"test-monthly");
+        when(play.lookup(SUB,receipt.token(),account.billingId())).thenReturn(
+            new Grant(expiry,true,"monthly","renewing"),
+            new Grant(expiry,true,"monthly","cancelled"),
+            new Grant(Instant.EPOCH,true));
+        assertEquals("renewing",api.claim(customer,receipt).renewal());
+        var stopped = api.details(customer,true);
+        assertEquals("cancelled",stopped.renewal());
+        assertEquals("monthly",stopped.premiumKind());
+        assertEquals(expiry,stopped.premiumUntil());
+        assertEquals("premium",stopped.plan());
+        var expired = api.details(customer,true);
+        assertEquals("expired",expired.premiumKind());
+        assertEquals("free",expired.plan());
+        assertNull(expired.renewal());
     }
 
     @Test void disabledInvalidPendingAndRetry() {
@@ -65,6 +94,7 @@ class PlayBillingTest {
             .doNothing().when(play).acknowledge(LIFE,receipt.token());
         assertThrows(ResponseStatusException.class,()->api.claim(identity,receipt));
         assertEquals(FOREVER,api.current(identity).premiumUntil());
+        assertEquals("lifetime",api.current(identity).premiumKind());
         verify(play,times(2)).acknowledge(LIFE,receipt.token());
     }
 
@@ -88,6 +118,7 @@ class PlayBillingTest {
         assertEquals("free",api.current(alice).plan());
         db.sql("INSERT INTO nv_premium(account_id,valid_until) VALUES (?,?)").params(account.accountId(),later.atOffset(ZoneOffset.UTC)).update();
         assertEquals(later,api.current(alice).premiumUntil());
+        assertEquals("manual",api.current(alice).premiumKind());
         api.delete(alice);
         assertEquals(0,db.sql("SELECT count(*) FROM nv_play_purchase WHERE token='test-sub'").query(Integer.class).single());
     }

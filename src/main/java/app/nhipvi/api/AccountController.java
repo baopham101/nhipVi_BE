@@ -18,7 +18,8 @@ class AccountController {
     private final PlayBilling billing;
     AccountController(JdbcClient db, PlayBilling billing) { this.db = db; this.billing = billing; }
 
-    record Account(UUID accountId, String plan, Instant premiumUntil, Instant checkedAt, String billingId) {}
+    record Account(UUID accountId, String plan, Instant premiumUntil, Instant checkedAt, String billingId,
+                   String premiumKind, String renewal) {}
     record LocalAccount(UUID id, OffsetDateTime manual) {}
 
     // A background refresh must never recreate a deleted account.
@@ -39,21 +40,31 @@ class AccountController {
             .optional().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
     }
 
-    @GetMapping
     Account current(@AuthenticationPrincipal Jwt identity) {
+        return read(identity,false,null);
+    }
+
+    @GetMapping
+    Account details(@AuthenticationPrincipal Jwt identity,
+                    @RequestParam(name="refreshPlan", defaultValue="false") boolean refresh) {
+        return read(identity,refresh,null);
+    }
+
+    private Account read(Jwt identity, boolean refresh, PlayPublisher.Grant latest) {
         var local = local(identity);
         Instant manual = local.manual() == null ? Instant.EPOCH : local.manual().toInstant();
-        Instant until = billing.entitlement(local.id(),identity.getSubject(),manual);
+        var membership = billing.entitlement(local.id(),identity.getSubject(),manual,refresh,latest);
+        Instant until = membership.until();
         Instant now = Instant.now();
         boolean premium = until.isAfter(now);
         return new Account(local.id(),premium ? "premium" : "free",premium ? until : null,now,
-            billing.binding(identity.getSubject()));
+            billing.binding(identity.getSubject()),membership.kind(),membership.renewal());
     }
 
     @PostMapping("/play")
     Account claim(@AuthenticationPrincipal Jwt identity, @RequestBody PlayBilling.Receipt receipt) {
-        billing.claim(local(identity).id(),identity.getSubject(),receipt);
-        return current(identity);
+        var verified = billing.claim(local(identity).id(),identity.getSubject(),receipt);
+        return read(identity,false,verified);
     }
 
     @DeleteMapping

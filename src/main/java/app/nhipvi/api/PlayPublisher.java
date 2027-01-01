@@ -23,7 +23,9 @@ class PlayPublisher {
     private GoogleCredentials credentials;
     PlayPublisher(ObjectMapper mapper) { this.mapper = mapper; }
 
-    record Grant(Instant until, boolean acknowledged) {}
+    record Grant(Instant until, boolean acknowledged, String basePlan, String renewal) {
+        Grant(Instant until, boolean acknowledged) { this(until, acknowledged, null, null); }
+    }
     private synchronized String accessToken() throws Exception {
         if (credentials == null) {
             credentials = GoogleCredentials.getApplicationDefault()
@@ -65,13 +67,24 @@ class PlayPublisher {
         if (!owner.equals(binding)) throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         boolean ack = "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED".equals(data.path("acknowledgementState").asString(""));
         Instant until = Instant.EPOCH;
+        String basePlan = null, renewal = null;
+        String state = data.path("subscriptionState").asString("");
         if (sub && Set.of("SUBSCRIPTION_STATE_ACTIVE","SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
-                "SUBSCRIPTION_STATE_CANCELED").contains(data.path("subscriptionState").asString(""))) {
+                "SUBSCRIPTION_STATE_CANCELED").contains(state)) {
             for (var item : data.path("lineItems")) {
                 if (SUB.equals(item.path("productId").asString("")) &&
                     Set.of("monthly","yearly").contains(item.path("offerDetails").path("basePlanId").asString(""))) {
                     Instant expiry = Instant.parse(item.path("expiryTime").asString());
-                    if (expiry.isAfter(until)) until = expiry;
+                    if (expiry.isAfter(until)) {
+                        until = expiry;
+                        basePlan = item.path("offerDetails").path("basePlanId").asString();
+                        var auto = item.path("autoRenewingPlan").path("autoRenewEnabled");
+                        renewal = switch (state) {
+                            case "SUBSCRIPTION_STATE_CANCELED" -> "cancelled";
+                            case "SUBSCRIPTION_STATE_IN_GRACE_PERIOD" -> "grace";
+                            default -> auto.isBoolean() ? (auto.asBoolean() ? "renewing" : "cancelled") : null;
+                        };
+                    }
                 }
             }
         } else if (LIFE.equals(product) && "PURCHASED".equals(data.path("purchaseStateContext").path("purchaseState").asString(""))) {
@@ -79,7 +92,7 @@ class PlayPublisher {
                 if (LIFE.equals(item.path("productId").asString(""))) until = FOREVER;
             }
         }
-        return new Grant(until,ack);
+        return new Grant(until,ack,basePlan,renewal);
     }
 
     void acknowledge(String product, String token) {

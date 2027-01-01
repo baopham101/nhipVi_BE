@@ -35,15 +35,15 @@ class PlayBilling {
         } catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
     }
 
-    void claim(UUID owner, String subject, Receipt receipt) {
+    PlayPublisher.Grant claim(UUID owner, String subject, Receipt receipt) {
         if (!enabled) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
         if (receipt.product() == null || !Set.of(PlayPublisher.LIFE,PlayPublisher.SUB).contains(receipt.product())
             || receipt.token() == null || !receipt.token().matches("[A-Za-z0-9._=+~-]{1,2048}"))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
-        verify(owner, binding(subject), receipt, true);
+        return verify(owner, binding(subject), receipt, true);
     }
 
-    private void verify(UUID id, String binding, Receipt receipt, boolean claim) {
+    private PlayPublisher.Grant verify(UUID id, String binding, Receipt receipt, boolean claim) {
         var grant = publisher.lookup(receipt.product(),receipt.token(),binding);
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         boolean valid = grant.until().isAfter(now.toInstant());
@@ -65,27 +65,39 @@ class PlayBilling {
             db.sql("UPDATE nv_play_purchase SET acknowledged=true WHERE token=? AND account_id=?")
                 .params(receipt.token(),id).update();
         }
+        return grant;
     }
 
-    Instant entitlement(UUID id, String subject, Instant manual) {
-        if (!enabled) return manual;
+    record Membership(Instant until, String kind, String renewal) {}
+    Membership entitlement(UUID id, String subject, Instant manual, boolean refresh, PlayPublisher.Grant latest) {
+        var manualPlan = new Membership(manual, manual.isAfter(Instant.EPOCH) ? "manual" : null, null);
+        if (!enabled) return manualPlan;
         var now = OffsetDateTime.now(ZoneOffset.UTC);
         var stale = db.sql("""
             SELECT product, token FROM nv_play_purchase WHERE account_id=? AND valid_until > ?
               AND (acknowledged=false OR checked_at < ? OR (valid_until <= ? AND checked_at < valid_until))
-            """).params(id,Instant.EPOCH.atOffset(ZoneOffset.UTC),now.minusMinutes(15),now)
+            """).params(id,Instant.EPOCH.atOffset(ZoneOffset.UTC),refresh ? now : now.minusMinutes(15),now)
             .query((row,i)->new Receipt(row.getString(1),row.getString(2))).list();
         for (var receipt : stale) {
             try {
-                verify(id,binding(subject),receipt,false);
+                var grant = verify(id,binding(subject),receipt,false);
+                if (latest == null || grant.until().isAfter(latest.until())) latest = grant;
             } catch (ResponseStatusException ex) {
                 // A publisher outage must not block independent manual access.
                 if (!manual.isAfter(Instant.now()) || !ex.getStatusCode().is5xxServerError()) throw ex;
-                return manual;
+                return manualPlan;
             }
         }
-        return db.sql("SELECT valid_until FROM nv_play_purchase WHERE account_id=? AND acknowledged=true")
-            .param(id).query(OffsetDateTime.class).list().stream().map(OffsetDateTime::toInstant)
-            .reduce(manual,(a,b)->a.isAfter(b)?a:b);
+        var dates = db.sql("SELECT valid_until FROM nv_play_purchase WHERE account_id=? AND (acknowledged=true OR valid_until<=?)")
+            .params(id,now).query(OffsetDateTime.class).list();
+        if (dates.isEmpty()) return manualPlan;
+        var until = dates.stream().map(OffsetDateTime::toInstant).max(Instant::compareTo).orElseThrow();
+        if (manual.isAfter(until)) return manualPlan;
+        if (!until.isAfter(now.toInstant())) return new Membership(until,"expired",null);
+        if (until.equals(PlayPublisher.FOREVER)) return new Membership(until,"lifetime",null);
+        // A cached expiry alone cannot tell us whether auto-renewal is on.
+        if (latest != null && latest.basePlan()!=null && latest.until().toEpochMilli()==until.toEpochMilli())
+            return new Membership(until,latest.basePlan(),latest.renewal());
+        return new Membership(until,"subscription",null);
     }
 }
