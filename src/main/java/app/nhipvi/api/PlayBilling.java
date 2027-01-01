@@ -55,6 +55,30 @@ class PlayBilling {
             .ifPresent(owner -> verify(owner.id(),binding(owner.subject()),new Receipt(owner.product(),token),false));
     }
 
+    // A rolling deploy may precede the Supabase migration. Recheck until it is visible.
+    private volatile boolean migrated;
+    private boolean historyEnabled() {
+        if (!migrated) {
+            boolean ready = db.sql("SELECT * FROM nv_play_purchase WHERE 1=0")
+                .query((org.springframework.jdbc.core.ResultSetExtractor<Boolean>) rows -> {
+                    var columns = rows.getMetaData();
+                    for (int i = 1; i <= columns.getColumnCount(); i++)
+                        if ("play_state".equalsIgnoreCase(columns.getColumnName(i))) return true;
+                    return false;
+                });
+            if (ready) migrated = true;
+        }
+        return migrated;
+    }
+
+    static OffsetDateTime accessEnd(PlayPublisher.Grant grant, Instant now) {
+        if (!grant.until().equals(Instant.EPOCH)) return grant.until().atOffset(ZoneOffset.UTC);
+        // Only an elapsed expiry may stand in for a disabled grant.
+        var expiry = grant.reportedExpiry();
+        return expiry != null && expiry.isAfter(Instant.EPOCH) && !expiry.isAfter(now)
+            ? expiry.atOffset(ZoneOffset.UTC) : null;
+    }
+
     private PlayPublisher.Grant verify(UUID id, String binding, Receipt receipt, boolean claim) {
         // Order competing RTDN and app checks by their start, not the response arrival.
         var started = OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
@@ -62,16 +86,36 @@ class PlayBilling {
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         boolean valid = grant.until().isAfter(now.toInstant());
         if (claim && !valid) throw new ResponseStatusException(HttpStatus.CONFLICT);
-        if (claim) {
-            db.sql("""
-                INSERT INTO nv_play_purchase(token, account_id, product, valid_until, checked_at, acknowledged)
-                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-                """).params(receipt.token(),id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged()).update();
+        int count;
+        if (historyEnabled()) {
+            var end = accessEnd(grant,now.toInstant());
+            var expiry = grant.reportedExpiry() == null ? null : grant.reportedExpiry().atOffset(ZoneOffset.UTC);
+            if (claim) {
+                db.sql("""
+                    INSERT INTO nv_play_purchase(token,account_id,product,valid_until,checked_at,acknowledged,
+                        play_state,play_expires_at,base_plan,renewal)
+                    VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+                    """).params(receipt.token(),id,receipt.product(),end,started,grant.acknowledged(),
+                        grant.state(),expiry,grant.basePlan(),grant.renewal()).update();
+            }
+            count = db.sql("""
+                UPDATE nv_play_purchase SET valid_until=?, checked_at=?, acknowledged=?,
+                    play_state=?, play_expires_at=COALESCE(?,play_expires_at), base_plan=COALESCE(?,base_plan), renewal=?
+                WHERE token=? AND account_id=? AND product=? AND checked_at <= ?
+                """).params(end,started,grant.acknowledged(),grant.state(),expiry,grant.basePlan(),grant.renewal(),
+                    receipt.token(),id,receipt.product(),started).update();
+        } else {
+            if (claim) {
+                db.sql("""
+                    INSERT INTO nv_play_purchase(token, account_id, product, valid_until, checked_at, acknowledged)
+                    VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                    """).params(receipt.token(),id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged()).update();
+            }
+            count = db.sql("""
+                UPDATE nv_play_purchase SET valid_until=?, checked_at=?, acknowledged=?
+                WHERE token=? AND account_id=? AND product=? AND checked_at <= ?
+                """).params(grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged(),receipt.token(),id,receipt.product(),started).update();
         }
-        int count = db.sql("""
-            UPDATE nv_play_purchase SET valid_until=?, checked_at=?, acknowledged=?
-            WHERE token=? AND account_id=? AND product=? AND checked_at <= ?
-            """).params(grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged(),receipt.token(),id,receipt.product(),started).update();
         if (count != 1) throw new ResponseStatusException(HttpStatus.CONFLICT);
         // The grant must be durable before acknowledgement. A later sync retries interrupted acknowledgements.
         if (valid && !grant.acknowledged()) {
@@ -88,9 +132,9 @@ class PlayBilling {
         if (!enabled) return manualPlan;
         var now = OffsetDateTime.now(ZoneOffset.UTC);
         var stale = db.sql("""
-            SELECT product, token FROM nv_play_purchase WHERE account_id=? AND valid_until > ?
-              AND (acknowledged=false OR checked_at < ? OR (valid_until <= ? AND checked_at < valid_until))
-            """).params(id,Instant.EPOCH.atOffset(ZoneOffset.UTC),refresh ? now : now.minusMinutes(15),now)
+            SELECT product, token FROM nv_play_purchase WHERE account_id=? AND valid_until > checked_at
+              AND (acknowledged=false OR checked_at < ? OR valid_until <= ?)
+            """).params(id,refresh ? now : now.minusMinutes(15),now)
             .query((row,i)->new Receipt(row.getString(1),row.getString(2))).list();
         for (var receipt : stale) {
             try {
@@ -102,8 +146,8 @@ class PlayBilling {
                 return manualPlan;
             }
         }
-        var dates = db.sql("SELECT valid_until FROM nv_play_purchase WHERE account_id=? AND (acknowledged=true OR valid_until<=?)")
-            .params(id,now).query(OffsetDateTime.class).list();
+        var dates = db.sql("SELECT COALESCE(valid_until,?) FROM nv_play_purchase WHERE account_id=? AND (acknowledged=true OR valid_until<=? OR valid_until IS NULL)")
+            .params(Instant.EPOCH.atOffset(ZoneOffset.UTC),id,now).query(OffsetDateTime.class).list();
         if (dates.isEmpty()) return manualPlan;
         var until = dates.stream().map(OffsetDateTime::toInstant).max(Instant::compareTo).orElseThrow();
         if (manual.isAfter(until)) return manualPlan;

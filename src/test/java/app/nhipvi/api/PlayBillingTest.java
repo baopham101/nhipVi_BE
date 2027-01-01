@@ -90,6 +90,59 @@ class PlayBillingTest {
         api.delete(user);
     }
 
+    @Test void apiKeepsWorkingBeforeAndAfterMigrationWithoutRestart() {
+        var source = new org.springframework.jdbc.datasource.DriverManagerDataSource(
+            "jdbc:h2:mem:legacy;MODE=PostgreSQL;DB_CLOSE_DELAY=-1","sa","");
+        var local = JdbcClient.create(source);
+        local.sql("""
+            CREATE TABLE nv_play_purchase(token varchar primary key,account_id uuid,product varchar,
+                valid_until timestamp with time zone,checked_at timestamp with time zone,acknowledged boolean)
+            """).update();
+        var service = new PlayBilling(local,play,true);
+        var id = java.util.UUID.randomUUID();
+        var receipt = new PlayBilling.Receipt(SUB,"rolling-order");
+        when(play.lookup(SUB,receipt.token(),service.binding("tester"))).thenReturn(
+            new Grant(Instant.now().plusSeconds(3600),true,"monthly","renewing"));
+        service.claim(id,"tester",receipt);
+        assertTrue(service.entitlement(id,"tester",Instant.EPOCH,false,null).until().isAfter(Instant.now()));
+        local.sql("ALTER TABLE nv_play_purchase ADD (play_state varchar,play_expires_at timestamp with time zone,base_plan varchar,renewal varchar)").update();
+        service.claim(id,"tester",receipt);
+        assertEquals("monthly",local.sql("SELECT base_plan FROM nv_play_purchase").query(String.class).single());
+    }
+
+    @Test void retainedExpiryNeverRestoresDisabledAccess() {
+        var member = user("history");
+        var account = api.register(member);
+        try {
+            String expired = """
+                {"externalAccountIdentifiers":{"obfuscatedExternalAccountId":"%s"},
+                 "subscriptionState":"SUBSCRIPTION_STATE_EXPIRED",
+                 "lineItems":[{"productId":"nhipvi_premium","offerDetails":{"basePlanId":"yearly"},
+                 "expiryTime":"2024-02-29T01:00:00Z"}]}
+                """.formatted(account.billingId());
+            var past = parse(json.readTree(expired),SUB,account.billingId());
+            assertEquals("expired",past.state());
+            assertEquals("yearly",past.basePlan());
+            assertEquals(Instant.parse("2024-02-29T01:00:00Z"),past.reportedExpiry());
+            var hold = parse(json.readTree(expired.replace("EXPIRED","ON_HOLD").replace("2024","2096")),SUB,account.billingId());
+            assertNull(PlayBilling.accessEnd(hold,Instant.now()));
+            var receipt = new PlayBilling.Receipt(SUB,"history-order");
+            when(play.lookup(SUB,receipt.token(),account.billingId())).thenReturn(
+                new Grant(Instant.now().plusSeconds(3600),true,"yearly","renewing"),hold,past,
+                new Grant(Instant.EPOCH,false));
+            api.claim(member,receipt);
+            push("subscriptionNotification",receipt.token());
+            assertEquals("free",api.current(member).plan());
+            assertEquals(1,db.sql("SELECT count(*) FROM nv_play_purchase WHERE token='history-order' AND valid_until IS NULL AND play_state='on_hold' AND play_expires_at > now()").query(Integer.class).single());
+            push("subscriptionNotification",receipt.token());
+            assertEquals(past.reportedExpiry(),db.sql("SELECT valid_until FROM nv_play_purchase WHERE token='history-order'").query(OffsetDateTime.class).single().toInstant());
+            assertEquals("expired",api.current(member).premiumKind());
+            push("subscriptionNotification",receipt.token());
+            assertEquals(past.reportedExpiry(),db.sql("SELECT play_expires_at FROM nv_play_purchase WHERE token='history-order'").query(OffsetDateTime.class).single().toInstant());
+            assertEquals("free",api.current(member).plan());
+        } finally { api.delete(member); }
+    }
+
     @Test void statesAndOwnership() {
         String sub = """
             {"externalAccountIdentifiers":{"obfuscatedExternalAccountId":"a"},

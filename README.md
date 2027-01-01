@@ -118,3 +118,21 @@ Chỉ đồng bộ mã giao dịch đã liên kết tài khoản. Sự kiện đ
 4. Chỉ cân nhắc ENFORCE khi đã kiểm tra tỷ lệ lỗi, người mua đã cập nhật và đã thử phục hồi giao dịch. Chế độ này từ chối xác minh mua hoặc khôi phục khi thiếu bằng chứng hợp lệ (412) hoặc dịch vụ lỗi (503), kể cả bản cũ. Trở về MONITOR nếu cần. Không chặn đăng nhập, đọc sổ hoặc kiểm tra hạn gói đã liên kết. Không đảm bảo chống can thiệp vào mã cục bộ.
 
 [RTDN](https://developer.android.com/google/play/billing/getting-ready) · [Pub/Sub OIDC](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions) · [Play Integrity](https://developer.android.com/google/play/integrity/standard)
+
+### Lịch sử quyền Premium
+
+1. Đợi Render triển khai phiên bản hỗ trợ lịch sử. Hệ thống tiếp tục hỗ trợ bảng cũ trong lúc chờ. Chạy supabase/billing-history.sql sau billing.sql một lần trong Supabase SQL Editor bằng chủ sở hữu schema. Không cần đổi biến môi trường. Không hạ cấp về phiên bản chưa hỗ trợ ngày trống.
+2. Bảng nv_play_purchase chứa trạng thái mới nhất. valid_until là hạn quyền truy cập. play_expires_at là hạn thuê bao gần nhất Google trả về, có thể còn trong tương lai ngay cả khi quyền đã bị thu hồi. Khi không có ngày thật, trường này để trống. Gói trọn đời không có ngày kết thúc thuê bao.
+3. Bảng nv_play_history ghi lại các lần thay đổi sau khi xác minh. observed_at là lúc ghi nhận, không phải lúc thu tiền. Dòng legacy chỉ là ảnh chụp trạng thái cũ, không suy diễn thời điểm hết hạn từ checked_at. Không có doanh thu hoặc số tiền hoàn trong bảng này. Xóa tài khoản sẽ xóa lịch sử theo giao dịch.
+4. Dùng truy vấn chỉ đọc dưới đây. Không chia sẻ token, mã tài khoản hoặc dữ liệu nhận dạng.
+
+```sql
+SELECT p.product, h.base_plan, h.play_state, h.renewal, h.acknowledged,
+       h.play_expires_at AT TIME ZONE 'Asia/Ho_Chi_Minh' AS expires_vn,
+       h.observed_at AT TIME ZONE 'Asia/Ho_Chi_Minh' AS observed_vn
+FROM nhipvi.nv_play_history h
+JOIN nhipvi.nv_play_purchase p USING (purchase_id)
+ORDER BY h.observed_at DESC LIMIT 10;
+```
+
+Kiểm thử migration độc lập bằng node supabase/history-test.cjs sau khi đặt NODE_PATH tới node_modules chứa @electric-sql/pglite. Kiểm thử chỉ dùng PostgreSQL tạm trong bộ nhớ.

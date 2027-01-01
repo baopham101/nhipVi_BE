@@ -23,7 +23,11 @@ class PlayPublisher {
     private GoogleCredentials credentials;
     PlayPublisher(ObjectMapper mapper) { this.mapper = mapper; }
 
-    record Grant(Instant until, boolean acknowledged, String basePlan, String renewal) {
+    record Grant(Instant until, boolean acknowledged, String basePlan, String renewal, String state, Instant reportedExpiry) {
+        Grant(Instant until, boolean acknowledged, String basePlan, String renewal) {
+            this(until,acknowledged,basePlan,renewal,until.equals(Instant.EPOCH) ? "unavailable" : "active",
+                until.equals(Instant.EPOCH) || until.equals(FOREVER) ? null : until);
+        }
         Grant(Instant until, boolean acknowledged) { this(until, acknowledged, null, null); }
     }
     private synchronized String accessToken() throws Exception {
@@ -69,30 +73,51 @@ class PlayPublisher {
         Instant until = Instant.EPOCH;
         String basePlan = null, renewal = null;
         String state = data.path("subscriptionState").asString("");
-        if (sub && Set.of("SUBSCRIPTION_STATE_ACTIVE","SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
-                "SUBSCRIPTION_STATE_CANCELED").contains(state)) {
+        Instant reported = null;
+        boolean entitled = Set.of("SUBSCRIPTION_STATE_ACTIVE","SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+                "SUBSCRIPTION_STATE_CANCELED").contains(state);
+        if (sub) {
             for (var item : data.path("lineItems")) {
                 if (SUB.equals(item.path("productId").asString("")) &&
                     Set.of("monthly","yearly").contains(item.path("offerDetails").path("basePlanId").asString(""))) {
+                    if (!item.path("expiryTime").isString() && !entitled) continue;
                     Instant expiry = Instant.parse(item.path("expiryTime").asString());
-                    if (expiry.isAfter(until)) {
-                        until = expiry;
+                    if (reported == null || expiry.isAfter(reported)) {
+                        reported = expiry;
+                        if (entitled) until = expiry;
                         basePlan = item.path("offerDetails").path("basePlanId").asString();
                         var auto = item.path("autoRenewingPlan").path("autoRenewEnabled");
                         renewal = switch (state) {
                             case "SUBSCRIPTION_STATE_CANCELED" -> "cancelled";
                             case "SUBSCRIPTION_STATE_IN_GRACE_PERIOD" -> "grace";
-                            default -> auto.isBoolean() ? (auto.asBoolean() ? "renewing" : "cancelled") : null;
+                            default -> entitled && auto.isBoolean() ? (auto.asBoolean() ? "renewing" : "cancelled") : null;
                         };
                     }
                 }
             }
-        } else if (LIFE.equals(product) && "PURCHASED".equals(data.path("purchaseStateContext").path("purchaseState").asString(""))) {
+            state = switch (state) {
+                case "SUBSCRIPTION_STATE_ACTIVE" -> "active";
+                case "SUBSCRIPTION_STATE_CANCELED" -> "cancelled";
+                case "SUBSCRIPTION_STATE_IN_GRACE_PERIOD" -> "grace";
+                case "SUBSCRIPTION_STATE_EXPIRED" -> "expired";
+                case "SUBSCRIPTION_STATE_ON_HOLD" -> "on_hold";
+                case "SUBSCRIPTION_STATE_PAUSED" -> "paused";
+                case "SUBSCRIPTION_STATE_PENDING" -> "pending";
+                default -> "unavailable";
+            };
+            if (entitled && reported == null) state = "unavailable";
+        } else {
+            state = switch (data.path("purchaseStateContext").path("purchaseState").asString("")) {
+                case "PURCHASED" -> "purchased";
+                case "CANCELLED", "CANCELED" -> "cancelled";
+                case "PENDING" -> "pending";
+                default -> "unavailable";
+            };
             for (var item : data.path("productLineItem")) {
-                if (LIFE.equals(item.path("productId").asString(""))) until = FOREVER;
+                if ("purchased".equals(state) && LIFE.equals(product) && LIFE.equals(item.path("productId").asString(""))) until = FOREVER;
             }
         }
-        return new Grant(until,ack,basePlan,renewal);
+        return new Grant(until,ack,basePlan,renewal,state,reported);
     }
 
     void acknowledge(String product, String token) {

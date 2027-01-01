@@ -28,3 +28,5 @@ local.properties
 google-play.json
 **/google-play.json
 **/*service-account*.json
+
+!supabase/billing-history.sql

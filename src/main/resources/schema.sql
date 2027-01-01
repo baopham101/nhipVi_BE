@@ -11,7 +11,11 @@ CREATE TABLE IF NOT EXISTS nv_play_purchase (
     token VARCHAR(2048) PRIMARY KEY,
     account_id UUID NOT NULL REFERENCES nv_account(id) ON DELETE CASCADE,
     product VARCHAR(64) NOT NULL,
-    valid_until TIMESTAMP WITH TIME ZONE NOT NULL,
+    valid_until TIMESTAMP WITH TIME ZONE,
+    play_state VARCHAR(32),
+    play_expires_at TIMESTAMP WITH TIME ZONE,
+    base_plan VARCHAR(16),
+    renewal VARCHAR(16),
     checked_at TIMESTAMP WITH TIME ZONE NOT NULL,
     acknowledged BOOLEAN NOT NULL
 );
