@@ -91,8 +91,30 @@ Mặc định PLAY_BILLING_ENABLED=false. Triển khai riêng từ nhipVi_BE. Kh
 2. Bật Google Play Android Developer API trên Google Cloud. Tạo service account riêng, mời email dịch vụ vào Play Console chỉ cho com.nhipvi.app với quyền xem dữ liệu tài chính và quản lý đơn hàng, gói đăng ký theo [hướng dẫn Google](https://developers.google.com/android-publisher/getting_started).
 3. Trên Render, thêm Secret File google-play.json chứa JSON của tài khoản dịch vụ, giữ nguyên chứng chỉ Supabase. Đặt GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/google-play.json và PLAY_BILLING_ENABLED=true sau khi cấu hình sản phẩm. Triển khai lại rồi kiểm tra GET /v1/me có billingId khi đã xác thực. Tắt cờ cũng tạm dừng quyền từ Play, vẫn giữ quyền thủ công.
 4. POST /v1/me/play nhận product và token qua HTTPS với Google ID token như /v1/me. Chấp nhận nhipvi_premium (monthly, yearly) và nhipvi_lifetime. Máy chủ đối chiếu mã liên kết tài khoản, kiểm tra trạng thái, lưu trước khi xác nhận và không tiêu thụ giao dịch trọn đời. Không ghi nội dung yêu cầu hoặc URL gọi Google vào nhật ký.
-5. Khi truy vấn tài khoản, máy chủ kiểm tra lại giao dịch sau 15 phút hoặc khi đến hạn. Giao dịch chưa xác nhận được thử lại khi đồng bộ. Thiết bị có thể khôi phục khi mở lại ứng dụng. Chưa có RTDN hay tác vụ chạy độc lập khi người dùng vắng mặt. Trước khi bán rộng rãi, bổ sung theo dõi đơn chưa xác nhận và thông báo thời gian thực. Kiểm tra tài khoản thử, quyền bị thu hồi, gia hạn và hoàn tiền trên Play.
+5. Khi truy vấn tài khoản, máy chủ kiểm tra lại giao dịch sau 15 phút hoặc khi đến hạn. Giao dịch chưa xác nhận được thử lại khi đồng bộ. Thiết bị có thể khôi phục khi mở lại ứng dụng. RTDN cần được bật theo hướng dẫn bên dưới. Chưa có tác vụ định kỳ rà soát đơn chưa xác nhận. Kiểm tra tài khoản thử, quyền bị thu hồi, gia hạn và hoàn tiền trên Play.
 
 ### Trạng thái Premium
 
 GET /v1/me?refreshPlan=true yêu cầu xác minh lại với Play khi mở Quản lý Premium. premiumKind có thể là monthly, yearly, lifetime, manual, subscription (chưa biết kỳ hạn) hoặc expired. renewal là renewing, cancelled, grace hoặc null khi chưa xác định. Chỉ plan và premiumUntil quyết định quyền sử dụng. Trạng thái cancelled vẫn có quyền tới thời điểm hết hạn. Các trường mới không yêu cầu đổi schema.
+
+### Thông báo Google Play (RTDN)
+
+Không cần chạy thêm SQL. Để trống cả hai biến PLAY_PUSH khi chưa sử dụng. Endpoint sẽ từ chối mọi yêu cầu.
+
+1. Bật Cloud Pub/Sub API trong dự án Google Cloud. Tạo topic nhipvi-play-events, không cần tạo subscription mặc định. Cấp Pub/Sub Publisher trên riêng topic này cho google-play-developer-notifications@system.gserviceaccount.com.
+2. Tạo service account nhipvi-play-push không gán quyền dự án và không tạo khóa JSON. Đảm bảo service agent Pub/Sub có quyền tạo OIDC token cho tài khoản này (Service Account Token Creator trên service account nếu chưa có). Người tạo subscription cần quyền actAs trên tài khoản gửi.
+3. Trên Render đặt PLAY_PUSH_EMAIL bằng email của service account gửi, PLAY_PUSH_AUDIENCE bằng https://nhipvi-api.onrender.com/v1/play/rtdn. Giữ PLAY_BILLING_ENABLED=true và cấu hình xác minh Google Play đang dùng. Triển khai lại.
+4. Tạo push subscription cho topic trên. Endpoint và Audience đều bằng chính xác PLAY_PUSH_AUDIENCE. Bật Authentication với service account gửi. Giữ payload wrapping, đặt thời hạn xác nhận 120 giây và thử lại với exponential backoff.
+5. Trong Play Console, chọn Nhịp Ví → Monetise with Play → Monetisation setup. Bật Real-time developer notifications, nhập projects/PROJECT_ID/topics/nhipvi-play-events (dùng ID dự án), chọn cả thuê bao và sản phẩm mua một lần. Gửi thử, xác nhận log RTDN test received ở Render và HTTP 204 trước khi kết luận thành công.
+6. Dùng license tester để mua, hủy gia hạn và chờ hết hạn. Kiểm tra cả hoàn tiền có thu hồi. Đối chiếu valid_until và checked_at, không sao chép token vào log. Theo dõi lỗi push và số tin nhắn chưa xác nhận trên Pub/Sub.
+
+Chỉ đồng bộ mã giao dịch đã liên kết tài khoản. Sự kiện đến trước lần xác minh đầu tiên được bỏ qua, sau đó luồng mua hoặc khôi phục sẽ hỏi Google. Không tạo tài khoản từ RTDN. Khi Google tạm lỗi, Pub/Sub có thể thử lại. Ứng dụng ngoại tuyến nhận thay đổi ở lần xác minh thành công tiếp theo hoặc mất quyền khi hết hạn lưu cục bộ.
+
+### Play Integrity tiêu chuẩn cho yêu cầu mua và khôi phục
+
+1. Trong Play Console → App integrity → Play Integrity API, liên kết dự án Cloud dùng cho thông tin xác thực trên Render. Bật Play Integrity API trong dự án đó. Dùng số dự án (Project number), kiểm tra lại dự án của tài khoản dịch vụ đang dùng trước khi bật.
+2. Đặt PLAY_INTEGRITY_PROJECT bằng số dự án và PLAY_INTEGRITY_MODE=MONITOR trên Render. OFF là mặc định. Android từ 0.3.1 nhận số dự án qua /v1/me, tạo bằng chứng mới cho từng lần gửi biên nhận. Máy chủ xác minh bằng Google, đối chiếu tài khoản, sản phẩm, mã giao dịch, thời gian, ứng dụng, giấy phép và thiết bị. Không ghi token vào log.
+3. Cài từ Internal Testing, thử mua và khôi phục trên thiết bị thật. Kiểm tra log Play Integrity MONITOR ok. missing có thể đến từ bản cũ hoặc SDK gặp lỗi, unavailable là lỗi dịch vụ, rejected là bằng chứng không hợp lệ. MONITOR vẫn kiểm tra biên nhận với Google Play như trước.
+4. Chỉ cân nhắc ENFORCE khi đã kiểm tra tỷ lệ lỗi, người mua đã cập nhật và đã thử phục hồi giao dịch. Chế độ này từ chối xác minh mua hoặc khôi phục khi thiếu bằng chứng hợp lệ (412) hoặc dịch vụ lỗi (503), kể cả bản cũ. Trở về MONITOR nếu cần. Không chặn đăng nhập, đọc sổ hoặc kiểm tra hạn gói đã liên kết. Không đảm bảo chống can thiệp vào mã cục bộ.
+
+[RTDN](https://developer.android.com/google/play/billing/getting-ready) · [Pub/Sub OIDC](https://cloud.google.com/pubsub/docs/authenticate-push-subscriptions) · [Play Integrity](https://developer.android.com/google/play/integrity/standard)

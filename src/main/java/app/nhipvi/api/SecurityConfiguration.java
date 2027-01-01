@@ -15,6 +15,34 @@ import org.springframework.security.web.SecurityFilterChain;
 @Configuration
 class SecurityConfiguration {
     @Bean
+    @org.springframework.core.annotation.Order(1)
+    SecurityFilterChain push(HttpSecurity http,
+            @Value("${PLAY_PUSH_AUDIENCE:}") String audience,
+            @Value("${PLAY_PUSH_EMAIL:}") String email) throws Exception {
+        http.securityMatcher(PlayNotifications.PATH)
+            .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .csrf(c -> c.disable());
+        if (audience.isBlank() && email.isBlank())
+            return http.authorizeHttpRequests(a -> a.anyRequest().denyAll()).build();
+        if (!audience.startsWith("https://") || !audience.endsWith(PlayNotifications.PATH)
+                || !email.endsWith(".iam.gserviceaccount.com"))
+            throw new IllegalArgumentException("Invalid Play push settings");
+        var decoder = NimbusJwtDecoder.withJwkSetUri("https://www.googleapis.com/oauth2/v3/certs").build();
+        decoder.setJwtValidator(pushValidator(audience,email));
+        return http.authorizeHttpRequests(a -> a
+                .requestMatchers(HttpMethod.POST,PlayNotifications.PATH).authenticated()
+                .anyRequest().denyAll())
+            .oauth2ResourceServer(o -> o.jwt(j -> j.decoder(decoder))).build();
+    }
+
+    static OAuth2TokenValidator<Jwt> pushValidator(String audience, String email) {
+        return new DelegatingOAuth2TokenValidator<>(validator(audience), token ->
+            email.equals(token.getClaimAsString("email")) && Boolean.TRUE.equals(token.getClaim("email_verified"))
+                ? OAuth2TokenValidatorResult.success()
+                : OAuth2TokenValidatorResult.failure(new OAuth2Error("invalid_token")));
+    }
+
+    @Bean
     SecurityFilterChain security(HttpSecurity http) throws Exception {
         return http
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))

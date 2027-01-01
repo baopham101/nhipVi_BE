@@ -22,7 +22,8 @@ class PlayBilling {
         this.enabled = enabled;
     }
 
-    record Receipt(String product, String token) {
+    record Receipt(String product, String token, String integrityToken) {
+        Receipt(String product, String token) { this(product,token,null); }
         @Override public String toString() { return "Receipt[redacted]"; }
     }
 
@@ -43,7 +44,20 @@ class PlayBilling {
         return verify(owner, binding(subject), receipt, true);
     }
 
+    void refreshPurchase(String token) {
+        if (!enabled) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+        record Owner(UUID id, String subject, String product) {}
+        db.sql("""
+            SELECT a.id, a.google_subject, p.product FROM nv_play_purchase p
+            JOIN nv_account a ON a.id=p.account_id WHERE p.token=?
+            """).param(token).query((row,i) -> new Owner(row.getObject(1, UUID.class),
+                row.getString(2),row.getString(3))).optional()
+            .ifPresent(owner -> verify(owner.id(),binding(owner.subject()),new Receipt(owner.product(),token),false));
+    }
+
     private PlayPublisher.Grant verify(UUID id, String binding, Receipt receipt, boolean claim) {
+        // Order competing RTDN and app checks by their start, not the response arrival.
+        var started = OffsetDateTime.now(ZoneOffset.UTC).truncatedTo(java.time.temporal.ChronoUnit.MICROS);
         var grant = publisher.lookup(receipt.product(),receipt.token(),binding);
         OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
         boolean valid = grant.until().isAfter(now.toInstant());
@@ -52,18 +66,18 @@ class PlayBilling {
             db.sql("""
                 INSERT INTO nv_play_purchase(token, account_id, product, valid_until, checked_at, acknowledged)
                 VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-                """).params(receipt.token(),id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),now,grant.acknowledged()).update();
+                """).params(receipt.token(),id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged()).update();
         }
         int count = db.sql("""
             UPDATE nv_play_purchase SET valid_until=?, checked_at=?, acknowledged=?
-            WHERE token=? AND account_id=? AND product=?
-            """).params(grant.until().atOffset(ZoneOffset.UTC),now,grant.acknowledged(),receipt.token(),id,receipt.product()).update();
+            WHERE token=? AND account_id=? AND product=? AND checked_at <= ?
+            """).params(grant.until().atOffset(ZoneOffset.UTC),started,grant.acknowledged(),receipt.token(),id,receipt.product(),started).update();
         if (count != 1) throw new ResponseStatusException(HttpStatus.CONFLICT);
         // The grant must be durable before acknowledgement. A later sync retries interrupted acknowledgements.
         if (valid && !grant.acknowledged()) {
             publisher.acknowledge(receipt.product(),receipt.token());
-            db.sql("UPDATE nv_play_purchase SET acknowledged=true WHERE token=? AND account_id=?")
-                .params(receipt.token(),id).update();
+            db.sql("UPDATE nv_play_purchase SET acknowledged=true WHERE token=? AND account_id=? AND checked_at=?")
+                .params(receipt.token(),id,started).update();
         }
         return grant;
     }

@@ -16,7 +16,9 @@ import static org.mockito.Mockito.*;
 @SpringBootTest(properties = {
     "spring.datasource.url=jdbc:h2:mem:billing;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
     "spring.datasource.username=sa", "spring.datasource.password=",
-    "nhipvi.google-audience=test.apps.googleusercontent.com", "PLAY_BILLING_ENABLED=true"
+    "nhipvi.google-audience=test.apps.googleusercontent.com", "PLAY_BILLING_ENABLED=true",
+    "PLAY_PUSH_AUDIENCE=https://example.org/v1/play/rtdn",
+    "PLAY_PUSH_EMAIL=push@test.iam.gserviceaccount.com"
 })
 class PlayBillingTest {
     @Autowired AccountController api;
@@ -26,6 +28,66 @@ class PlayBillingTest {
 
     private Jwt user(String id) {
         return Jwt.withTokenValue("test").header("alg","none").subject(id).build();
+    }
+
+    @Autowired PlayNotifications notifications;
+    @Autowired org.springframework.web.context.WebApplicationContext context;
+
+    @Test void pushRequiresAuthentication() throws Exception {
+        var client = org.springframework.test.web.servlet.setup.MockMvcBuilders.webAppContextSetup(context)
+            .apply(org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers.springSecurity()).build();
+        client.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(PlayNotifications.PATH))
+            .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isUnauthorized());
+    }
+    private void push(String key,String token) {
+        String data = """
+            {"packageName":"com.nhipvi.app","%s":{"purchaseToken":"%s"}}
+            """.formatted(key,token);
+        notifications.receive(json.createObjectNode().set("message",json.createObjectNode().put("data",
+            java.util.Base64.getEncoder().encodeToString(data.getBytes(java.nio.charset.StandardCharsets.UTF_8)))));
+    }
+
+    @Test void notificationsRefreshKnownPurchasesOnly() {
+        push("testNotification","ignored");
+        push("subscriptionNotification","unknown");
+        verifyNoInteractions(play);
+        assertThrows(ResponseStatusException.class,()->notifications.receive(json.createObjectNode()));
+        var member = user("push");
+        var owner = api.register(member);
+        var expiry = Instant.now().plusSeconds(3600).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        when(play.lookup(SUB,"order",owner.billingId())).thenReturn(
+            new Grant(expiry,true),new Grant(expiry.plusSeconds(3600),true),new Grant(Instant.EPOCH,true));
+        api.claim(member,new PlayBilling.Receipt(SUB,"order"));
+        push("subscriptionNotification","order");
+        assertEquals(expiry.plusSeconds(3600),api.current(member).premiumUntil());
+        push("voidedPurchaseNotification","order");
+        push("subscriptionNotification","order");
+        assertEquals("free",api.current(member).plan());
+        when(play.lookup(LIFE,"life-order",owner.billingId())).thenReturn(
+            new Grant(FOREVER,true),new Grant(Instant.EPOCH,true));
+        api.claim(member,new PlayBilling.Receipt(LIFE,"life-order"));
+        push("oneTimeProductNotification","life-order");
+        assertEquals("free",api.current(member).plan());
+        api.delete(member);
+        clearInvocations(play);
+        push("subscriptionNotification","order");
+        verifyNoInteractions(play);
+    }
+
+    @Test void delayedResponseCannotOverwriteNewerRevocation() {
+        var user = user("race");
+        var account = api.register(user);
+        var receipt = new PlayBilling.Receipt(LIFE,"delayed-order");
+        when(play.lookup(LIFE,receipt.token(),account.billingId())).thenReturn(new Grant(FOREVER,true));
+        api.claim(user,receipt);
+        when(play.lookup(LIFE,receipt.token(),account.billingId())).thenAnswer(call -> {
+            db.sql("UPDATE nv_play_purchase SET checked_at=?, valid_until=? WHERE token=?")
+                .params(OffsetDateTime.now().plusSeconds(1),Instant.EPOCH.atOffset(ZoneOffset.UTC),receipt.token()).update();
+            return new Grant(FOREVER,true);
+        });
+        assertThrows(ResponseStatusException.class,()->api.claim(user,receipt));
+        assertEquals("free",api.current(user).plan());
+        api.delete(user);
     }
 
     @Test void statesAndOwnership() {

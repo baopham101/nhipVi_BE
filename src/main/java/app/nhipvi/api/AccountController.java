@@ -16,10 +16,11 @@ class AccountController {
     private final JdbcClient db;
 
     private final PlayBilling billing;
-    AccountController(JdbcClient db, PlayBilling billing) { this.db = db; this.billing = billing; }
+    private final PlayIntegrity integrity;
+    AccountController(JdbcClient db, PlayBilling billing, PlayIntegrity integrity) { this.integrity = integrity; this.db = db; this.billing = billing; }
 
     record Account(UUID accountId, String plan, Instant premiumUntil, Instant checkedAt, String billingId,
-                   String premiumKind, String renewal) {}
+                   String premiumKind, String renewal, String integrityProject) {}
     record LocalAccount(UUID id, OffsetDateTime manual) {}
 
     // A background refresh must never recreate a deleted account.
@@ -58,12 +59,14 @@ class AccountController {
         Instant now = Instant.now();
         boolean premium = until.isAfter(now);
         return new Account(local.id(),premium ? "premium" : "free",premium ? until : null,now,
-            billing.binding(identity.getSubject()),membership.kind(),membership.renewal());
+            billing.binding(identity.getSubject()),membership.kind(),membership.renewal(),integrity.project());
     }
 
     @PostMapping("/play")
     Account claim(@AuthenticationPrincipal Jwt identity, @RequestBody PlayBilling.Receipt receipt) {
-        var verified = billing.claim(local(identity).id(),identity.getSubject(),receipt);
+        var owner = local(identity);
+        integrity.check(billing.binding(identity.getSubject()),receipt);
+        var verified = billing.claim(owner.id(),identity.getSubject(),receipt);
         return read(identity,false,verified);
     }
 
