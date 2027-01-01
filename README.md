@@ -32,7 +32,7 @@ Kiểm thử chạy bằng H2 ở chế độ PostgreSQL với người dùng gi
 
 Khi đã đặt biến, chạy `.\gradlew.bat run` hoặc triển khai Dockerfile từ thư mục gốc của repo nhipVi_BE. Trên Render, để trống Root Directory và dùng `./Dockerfile`. Đặt dịch vụ sau HTTPS, chỉ cho phép proxy truy cập cổng ứng dụng, tắt ghi log tiêu đề Authorization và đặt giới hạn tần suất ở proxy. Máy chủ cần kết nối HTTPS ra ngoài để lấy khóa công khai của Google. Không công khai cổng PostgreSQL.
 
-Lần đầu chạy, ứng dụng tạo hai bảng từ `src/main/resources/schema.sql`. Khi triển khai thật, chủ cơ sở dữ liệu nên chạy tệp trước và đặt `SPRING_SQL_INIT_MODE=never` cho dịch vụ. Chỉ cấp quyền SELECT, INSERT, DELETE trên nv_account và SELECT trên nv_premium cho vai trò chạy ứng dụng. Quyền ghi gói dành cho quản trị viên hoặc dịch vụ xác minh thanh toán riêng.
+Lần đầu chạy, ứng dụng tạo ba bảng từ `src/main/resources/schema.sql`. Khi triển khai thật, chủ cơ sở dữ liệu nên chạy tệp trước và đặt `SPRING_SQL_INIT_MODE=never` cho dịch vụ. Chỉ cấp quyền SELECT, INSERT, DELETE trên nv_account và SELECT trên nv_premium cho vai trò chạy ứng dụng. Quyền ghi gói dành cho quản trị viên hoặc dịch vụ xác minh thanh toán riêng.
 
 Kiểm tra địa chỉ HTTPS bằng `curl.exe -i https://api.example.com/v1/me` sau khi thay tên miền. Không có token phải nhận 401. Tránh dán token vào lệnh, lịch sử shell hoặc chat.
 
@@ -75,10 +75,20 @@ VALUES ('YOUR_ACCOUNT_UUID', CURRENT_TIMESTAMP + INTERVAL '7 days')
 ON CONFLICT (account_id) DO UPDATE SET valid_until = EXCLUDED.valid_until;
 ```
 
-Để thu hồi, chạy `DELETE FROM nv_premium WHERE account_id = 'YOUR_ACCOUNT_UUID';` rồi kiểm tra gói trên máy. Không có API công khai tự cấp Premium. Khi có quyền, ứng dụng tắt quảng cáo và bỏ giới hạn số ví. Khi mất quyền, ví cũ được giữ nguyên. Quyền đã xác minh được lưu tối đa 24 giờ và không quá thời hạn còn lại của gói. Máy ngoại tuyến có thể nhận thay đổi muộn. Bản này chưa xử lý thanh toán, hoàn tiền, đồng bộ giao dịch hoặc giới hạn số thiết bị.
+Để thu hồi, chạy `DELETE FROM nv_premium WHERE account_id = 'YOUR_ACCOUNT_UUID';` rồi kiểm tra gói trên máy. Không có API công khai tự cấp Premium. Khi có quyền, ứng dụng tắt quảng cáo và bỏ giới hạn số ví. Khi mất quyền, ví cũ được giữ nguyên. Quyền đã xác minh được lưu tối đa 24 giờ và không quá thời hạn còn lại của gói. Máy ngoại tuyến có thể nhận thay đổi muộn. Bản này chưa đồng bộ sổ hoặc giới hạn số thiết bị.
 
 ## 5. Trước khi phát hành
 
 - Kiểm tra đăng nhập, đổi tài khoản, đăng xuất, mất mạng, thu hồi Premium và xóa tài khoản trên thiết bị thật. Xác nhận sổ không thay đổi.
 - Cập nhật chính sách công khai, Data safety, quyền truy cập ứng dụng và quy trình xóa tài khoản trên Play Console. Cung cấp [đường dẫn yêu cầu xóa](https://baopham101.github.io/nhipVi/privacy.html#delete) sau khi cập nhật website và xác minh quy trình hỗ trợ.
-- Kiểm tra lại cấu hình OAuth, quyền hạn PostgreSQL, HTTPS, chính sách lưu nhật ký và bản sao lưu. Tích hợp Google Play Billing và xác minh đơn hàng phía máy chủ trước khi bán Premium.
+- Kiểm tra lại cấu hình OAuth, quyền hạn PostgreSQL, HTTPS, chính sách lưu nhật ký và bản sao lưu. Thử xác minh đơn hàng phía máy chủ trước khi bán Premium.
+
+## Google Play Billing
+
+Mặc định PLAY_BILLING_ENABLED=false. Triển khai riêng từ nhipVi_BE. Không đưa khóa JSON, mã mua hàng hay dữ liệu người dùng vào Git, log, ảnh chụp hoặc biến EXPO_PUBLIC.
+
+1. Trên Supabase đã có setup.sql, chạy supabase/billing.sql bằng tài khoản chủ dự án. Giữ SPRING_SQL_INIT_MODE=never. Bảng nhipvi.nv_play_purchase tách khỏi quyền thủ công nv_premium. Xóa tài khoản sẽ xóa bản ghi mua hàng theo khóa ngoại.
+2. Bật Google Play Android Developer API trên Google Cloud. Tạo service account riêng, mời email dịch vụ vào Play Console chỉ cho com.nhipvi.app với quyền xem dữ liệu tài chính và quản lý đơn hàng, gói đăng ký theo [hướng dẫn Google](https://developers.google.com/android-publisher/getting_started).
+3. Trên Render, thêm Secret File google-play.json chứa JSON của tài khoản dịch vụ, giữ nguyên chứng chỉ Supabase. Đặt GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/google-play.json và PLAY_BILLING_ENABLED=true sau khi cấu hình sản phẩm. Triển khai lại rồi kiểm tra GET /v1/me có billingId khi đã xác thực. Tắt cờ cũng tạm dừng quyền từ Play, vẫn giữ quyền thủ công.
+4. POST /v1/me/play nhận product và token qua HTTPS với Google ID token như /v1/me. Chấp nhận nhipvi_premium (monthly, yearly) và nhipvi_lifetime. Máy chủ đối chiếu mã liên kết tài khoản, kiểm tra trạng thái, lưu trước khi xác nhận và không tiêu thụ giao dịch trọn đời. Không ghi nội dung yêu cầu hoặc URL gọi Google vào nhật ký.
+5. Khi truy vấn tài khoản, máy chủ kiểm tra lại giao dịch sau 15 phút hoặc khi đến hạn. Giao dịch chưa xác nhận được thử lại khi đồng bộ. Thiết bị có thể khôi phục khi mở lại ứng dụng. Chưa có RTDN hay tác vụ chạy độc lập khi người dùng vắng mặt. Trước khi bán rộng rãi, bổ sung theo dõi đơn chưa xác nhận và thông báo thời gian thực. Kiểm tra tài khoản thử, quyền bị thu hồi, gia hạn và hoàn tiền trên Play.

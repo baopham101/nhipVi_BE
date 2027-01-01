@@ -7,3 +7,11 @@ CREATE TABLE IF NOT EXISTS nv_premium (
     account_id UUID PRIMARY KEY REFERENCES nv_account(id) ON DELETE CASCADE,
     valid_until TIMESTAMP WITH TIME ZONE NOT NULL
 );
+CREATE TABLE IF NOT EXISTS nv_play_purchase (
+    token VARCHAR(2048) PRIMARY KEY,
+    account_id UUID NOT NULL REFERENCES nv_account(id) ON DELETE CASCADE,
+    product VARCHAR(64) NOT NULL,
+    valid_until TIMESTAMP WITH TIME ZONE NOT NULL,
+    checked_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    acknowledged BOOLEAN NOT NULL
+);

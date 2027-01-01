@@ -21,3 +21,10 @@ local.properties
 *.sql
 !src/main/resources/schema.sql
 !supabase/setup.sql
+!supabase/billing.sql
+*service-account*.json
+*credentials*.json
+
+google-play.json
+**/google-play.json
+**/*service-account*.json

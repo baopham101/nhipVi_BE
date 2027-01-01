@@ -1,0 +1,94 @@
+package app.nhipvi.api;
+
+import java.time.*;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.web.server.ResponseStatusException;
+import tools.jackson.databind.ObjectMapper;
+import static app.nhipvi.api.PlayPublisher.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+@SpringBootTest(properties = {
+    "spring.datasource.url=jdbc:h2:mem:billing;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
+    "spring.datasource.username=sa", "spring.datasource.password=",
+    "nhipvi.google-audience=test.apps.googleusercontent.com", "PLAY_BILLING_ENABLED=true"
+})
+class PlayBillingTest {
+    @Autowired AccountController api;
+    @Autowired JdbcClient db;
+    @Autowired ObjectMapper json;
+    @MockitoBean PlayPublisher play;
+
+    private Jwt user(String id) {
+        return Jwt.withTokenValue("test").header("alg","none").subject(id).build();
+    }
+
+    @Test void statesAndOwnership() {
+        String sub = """
+            {"externalAccountIdentifiers":{"obfuscatedExternalAccountId":"a"},
+             "subscriptionState":"SUBSCRIPTION_STATE_CANCELED",
+             "lineItems":[{"productId":"nhipvi_premium","offerDetails":{"basePlanId":"yearly"},
+             "expiryTime":"2032-01-02T00:00:00Z"}]}
+            """;
+        assertEquals(Instant.parse("2032-01-02T00:00:00Z"),parse(json.readTree(sub),SUB,"a").until());
+        assertThrows(ResponseStatusException.class,()->parse(json.readTree(sub),SUB,"b"));
+        for (String state : new String[]{"ON_HOLD","PENDING","EXPIRED","PAUSED"})
+            assertEquals(Instant.EPOCH,parse(json.readTree(sub.replace("CANCELED",state)),SUB,"a").until());
+        String life = """
+            {"obfuscatedExternalAccountId":"a","purchaseStateContext":{"purchaseState":"PURCHASED"},
+            "productLineItem":[{"productId":"nhipvi_lifetime"}]}
+            """;
+        assertEquals(FOREVER,parse(json.readTree(life),LIFE,"a").until());
+        assertEquals(Instant.EPOCH,parse(json.readTree(life.replace("PURCHASED","PENDING")),LIFE,"a").until());
+        assertEquals(Instant.EPOCH,parse(json.readTree(life.replace("nhipvi_lifetime","other")),LIFE,"a").until());
+    }
+
+    @Test void disabledInvalidPendingAndRetry() {
+        var identity=user("retry");
+        var account=api.register(identity);
+        var receipt=new PlayBilling.Receipt(LIFE,"test-life");
+        var disabled=new PlayBilling(db,play,false);
+        assertNull(disabled.binding("retry"));
+        assertThrows(ResponseStatusException.class,()->disabled.claim(account.accountId(),"retry",receipt));
+        assertThrows(ResponseStatusException.class,()->api.claim(identity,new PlayBilling.Receipt("bogus","x")));
+        verifyNoInteractions(play);
+        when(play.lookup(LIFE,receipt.token(),account.billingId()))
+            .thenReturn(new Grant(Instant.EPOCH,false),new Grant(FOREVER,false));
+        assertThrows(ResponseStatusException.class,()->api.claim(identity,receipt));
+        verify(play,never()).acknowledge(LIFE,receipt.token());
+        doThrow(new ResponseStatusException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE))
+            .doNothing().when(play).acknowledge(LIFE,receipt.token());
+        assertThrows(ResponseStatusException.class,()->api.claim(identity,receipt));
+        assertEquals(FOREVER,api.current(identity).premiumUntil());
+        verify(play,times(2)).acknowledge(LIFE,receipt.token());
+    }
+
+    @Test void renewalRefundManualAndDeletion() {
+        var alice=user("alice");
+        var account=api.register(alice);
+        var receipt=new PlayBilling.Receipt(SUB,"test-sub");
+        var later=Instant.now().plusSeconds(5000).truncatedTo(java.time.temporal.ChronoUnit.SECONDS);
+        when(play.lookup(SUB,receipt.token(),account.billingId()))
+            .thenReturn(new Grant(later,false),new Grant(later,true),
+                        new Grant(later.plusSeconds(5000),true),new Grant(Instant.EPOCH,true));
+        assertEquals("premium",api.claim(alice,receipt).plan());
+        assertEquals(later,api.claim(alice,receipt).premiumUntil());
+        verify(play).acknowledge(SUB,receipt.token());
+        var bob=api.register(user("bob"));
+        when(play.lookup(SUB,receipt.token(),bob.billingId())).thenReturn(new Grant(later,true));
+        assertThrows(ResponseStatusException.class,()->api.claim(user("bob"),receipt));
+        db.sql("UPDATE nv_play_purchase SET checked_at=? WHERE token='test-sub'").param(OffsetDateTime.now().minusHours(1)).update();
+        assertEquals(later.plusSeconds(5000),api.current(alice).premiumUntil());
+        db.sql("UPDATE nv_play_purchase SET checked_at=? WHERE token='test-sub'").param(OffsetDateTime.now().minusHours(1)).update();
+        assertEquals("free",api.current(alice).plan());
+        db.sql("INSERT INTO nv_premium(account_id,valid_until) VALUES (?,?)").params(account.accountId(),later.atOffset(ZoneOffset.UTC)).update();
+        assertEquals(later,api.current(alice).premiumUntil());
+        api.delete(alice);
+        assertEquals(0,db.sql("SELECT count(*) FROM nv_play_purchase WHERE token='test-sub'").query(Integer.class).single());
+    }
+}

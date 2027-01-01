@@ -22,6 +22,7 @@ class SecurityConfiguration {
             .authorizeHttpRequests(a -> a
                 .requestMatchers(HttpMethod.GET, "/v1/me").authenticated()
                 .requestMatchers(HttpMethod.POST, "/v1/me").authenticated()
+                .requestMatchers(HttpMethod.POST, "/v1/me/play").authenticated()
                 .requestMatchers(HttpMethod.DELETE, "/v1/me").authenticated()
                 .anyRequest().denyAll())
             .oauth2ResourceServer(o -> o.jwt(j -> {}))

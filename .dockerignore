@@ -10,3 +10,7 @@
 **/.env*
 **/*.key
 **/*.p12
+
+google-play.json
+**/google-play.json
+**/*service-account*.json

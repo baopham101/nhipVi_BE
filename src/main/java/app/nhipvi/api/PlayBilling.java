@@ -1,0 +1,91 @@
+package app.nhipvi.api;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.*;
+import java.util.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Service;
+import org.springframework.web.server.ResponseStatusException;
+
+@Service
+class PlayBilling {
+    private final JdbcClient db;
+    private final PlayPublisher publisher;
+    private final boolean enabled;
+    PlayBilling(JdbcClient db, PlayPublisher publisher, @Value("${PLAY_BILLING_ENABLED:false}") boolean enabled) {
+        this.db = db;
+        this.publisher = publisher;
+        this.enabled = enabled;
+    }
+
+    record Receipt(String product, String token) {
+        @Override public String toString() { return "Receipt[redacted]"; }
+    }
+
+    // Stable for the same Google identity even after account deletion and re-registration.
+    String binding(String subject) {
+        if (!enabled) return null;
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                .digest(("com.nhipvi.app/play/" + subject).getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
+
+    void claim(UUID owner, String subject, Receipt receipt) {
+        if (!enabled) throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE);
+        if (receipt.product() == null || !Set.of(PlayPublisher.LIFE,PlayPublisher.SUB).contains(receipt.product())
+            || receipt.token() == null || !receipt.token().matches("[A-Za-z0-9._=+~-]{1,2048}"))
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
+        verify(owner, binding(subject), receipt, true);
+    }
+
+    private void verify(UUID id, String binding, Receipt receipt, boolean claim) {
+        var grant = publisher.lookup(receipt.product(),receipt.token(),binding);
+        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+        boolean valid = grant.until().isAfter(now.toInstant());
+        if (claim && !valid) throw new ResponseStatusException(HttpStatus.CONFLICT);
+        if (claim) {
+            db.sql("""
+                INSERT INTO nv_play_purchase(token, account_id, product, valid_until, checked_at, acknowledged)
+                VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+                """).params(receipt.token(),id,receipt.product(),grant.until().atOffset(ZoneOffset.UTC),now,grant.acknowledged()).update();
+        }
+        int count = db.sql("""
+            UPDATE nv_play_purchase SET valid_until=?, checked_at=?, acknowledged=?
+            WHERE token=? AND account_id=? AND product=?
+            """).params(grant.until().atOffset(ZoneOffset.UTC),now,grant.acknowledged(),receipt.token(),id,receipt.product()).update();
+        if (count != 1) throw new ResponseStatusException(HttpStatus.CONFLICT);
+        // The grant must be durable before acknowledgement. A later sync retries interrupted acknowledgements.
+        if (valid && !grant.acknowledged()) {
+            publisher.acknowledge(receipt.product(),receipt.token());
+            db.sql("UPDATE nv_play_purchase SET acknowledged=true WHERE token=? AND account_id=?")
+                .params(receipt.token(),id).update();
+        }
+    }
+
+    Instant entitlement(UUID id, String subject, Instant manual) {
+        if (!enabled) return manual;
+        var now = OffsetDateTime.now(ZoneOffset.UTC);
+        var stale = db.sql("""
+            SELECT product, token FROM nv_play_purchase WHERE account_id=? AND valid_until > ?
+              AND (acknowledged=false OR checked_at < ? OR (valid_until <= ? AND checked_at < valid_until))
+            """).params(id,Instant.EPOCH.atOffset(ZoneOffset.UTC),now.minusMinutes(15),now)
+            .query((row,i)->new Receipt(row.getString(1),row.getString(2))).list();
+        for (var receipt : stale) {
+            try {
+                verify(id,binding(subject),receipt,false);
+            } catch (ResponseStatusException ex) {
+                // A publisher outage must not block independent manual access.
+                if (!manual.isAfter(Instant.now()) || !ex.getStatusCode().is5xxServerError()) throw ex;
+                return manual;
+            }
+        }
+        return db.sql("SELECT valid_until FROM nv_play_purchase WHERE account_id=? AND acknowledged=true")
+            .param(id).query(OffsetDateTime.class).list().stream().map(OffsetDateTime::toInstant)
+            .reduce(manual,(a,b)->a.isAfter(b)?a:b);
+    }
+}
