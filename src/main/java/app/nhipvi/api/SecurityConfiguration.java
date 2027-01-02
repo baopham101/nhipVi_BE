@@ -51,6 +51,7 @@ class SecurityConfiguration {
                 .requestMatchers(HttpMethod.POST, DemoController.PATH).permitAll()
                 .requestMatchers(HttpMethod.GET, "/v1/me").authenticated()
                 .requestMatchers(HttpMethod.POST, "/v1/me").authenticated()
+                .requestMatchers(HttpMethod.POST, AssistantController.PATH).authenticated()
                 .requestMatchers(HttpMethod.POST, "/v1/me/play").authenticated()
                 .requestMatchers(HttpMethod.DELETE, "/v1/me").authenticated()
                 .anyRequest().denyAll())

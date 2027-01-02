@@ -162,3 +162,21 @@ POST /v1/demo dùng mã ngẫu nhiên 128 bit trong tiêu đề Authorization th
 Chạy tools/DemoAccess.ps1 trên Windows với -Action Create duy nhất một lần. Mã được bảo vệ bằng DPAPI của người dùng Windows trong LocalAppData/NhipVi/demo-access.dpapi. Chạy với -Action Render để sao chép mã băm vào biến DEMO_CODE_SHA256 của Render. Sau khi triển khai, dùng -Action Play để sao chép mã gốc vào trường Password trong Sign-in details. Không gửi mã vào chat hoặc Git. Xóa lịch sử clipboard sau khi dán. Thử nhập trên bản Android 19 trở lên, kiểm tra các tính năng Premium và kết thúc phiên.
 
 Muốn ngừng cấp phiên mới, bỏ biến và triển khai lại. Muốn đổi mã, lưu bản cũ ở nơi an toàn ngoài Git, đổi tên tệp DPAPI rồi tạo mã mới và cập nhật cả Render lẫn Play Console. Phiên đã cấp có thể hoạt động đến khi hết hạn. Không thay mã giữa đợt xét duyệt.
+
+## Online assistant
+
+Set CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN on the Render web service.
+Create an account-scoped Workers AI token at https://developers.cloudflare.com/workers-ai/get-started/rest-api/
+with Workers AI Read and Edit. Never put the token in Expo, source control or logs.
+With either variable absent, POST /v1/me/assistant returns 503 to an authenticated valid request.
+The endpoint requires the existing Google ID token, an existing account and explicit session consent.
+It sends only chat content to the fixed Cloudflare model, never the ID token or ledger.
+The five-success daily free limit uses Asia/Ho_Chi_Minh and resets on process restart.
+This trial assumes one Render instance. The app also enforces its shared device chat quota.
+Premium is subject to service capacity and Cloudflare quota. Use the Free plan for testing.
+Before scaling, persist usage counters across restarts and replicas.
+
+Smoke test on Android with a signed-in account and synthetic text only. Enable online AI,
+send “Gợi ý cách tiết kiệm tiền ăn”, then ask “Cho mình một ví dụ nữa”.
+Check a reply marked AI online, turn it off and confirm offline reports still work.
+Do not log authorization headers, request bodies or provider output.
